@@ -915,7 +915,7 @@ const UX = (() => {
     if (gs.story?.branchLabel) {
       hint = `${gs.story.branchLabel}${gs.story.summary ? ` - ${gs.story.summary}` : ''} · ${hint}`;
     } else if (gs.online?.statusLine) {
-      hint = `${gs.online.statusLine} · ${hint}`;
+      hint = `${escapeHtml(gs.online.statusLine)} · ${hint}`;
     }
 
     const showCancel = hasActiveOrder(gs);

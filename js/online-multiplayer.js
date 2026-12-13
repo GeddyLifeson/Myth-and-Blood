@@ -60,6 +60,78 @@ const OnlineMultiplayer = (() => {
     return SaveFormat.fromText(text);
   }
 
+  // A pasted code is untrusted. These checks run before anything is stored or drawn, and ids
+  // keep the exact shape randomRoomId() makes (so "__proto__" and markup cannot pass).
+  const PVP_ID_RE = /^PVP-[A-Z0-9]{1,12}-[A-Z0-9]{1,8}$/;
+  const COOP_ID_RE = /^COOP-[A-Z0-9]{1,12}-[A-Z0-9]{1,8}$/;
+  const CMD_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+  const DIFFICULTY_RE = /^[a-z0-9_-]{1,24}$/;
+  const isNum = (n) => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 1e13;
+  const isText = (t, max) => typeof t === 'string' && t.length <= max;
+  const clampName = (t) => (typeof t === 'string' ? t.slice(0, 24) : 'Commander');
+  const cleanDifficulty = (d) => (typeof d === 'string' && DIFFICULTY_RE.test(d) ? d : 'normal');
+
+  /** A fresh, checked copy of a decoded duel, or null. Only known fields are copied. */
+  function cleanPvpMatch(m) {
+    if (!m || typeof m !== 'object' || !PVP_ID_RE.test(m.id) || !isText(m.seed, 64)) return null;
+    if (!Array.isArray(m.entries) || m.entries.length > 50) return null;
+    const entries = [];
+    for (const e of m.entries) {
+      if (!e || typeof e !== 'object' || !CMD_ID_RE.test(e.commanderId)) return null;
+      if (!isNum(e.wave) || !isNum(e.score)) return null;
+      if (e.kills !== undefined && !isNum(e.kills)) return null;
+      entries.push({
+        commanderId: e.commanderId,
+        name: clampName(e.name),
+        wave: e.wave,
+        kills: e.kills ?? 0,
+        score: e.score,
+        victory: !!e.victory,
+        cheated: !!e.cheated,
+        at: isNum(e.at) ? e.at : 0,
+      });
+    }
+    return {
+      id: m.id,
+      seed: m.seed,
+      difficulty: cleanDifficulty(m.difficulty),
+      entries,
+      createdAt: isNum(m.createdAt) ? m.createdAt : Date.now(),
+      updatedAt: isNum(m.updatedAt) ? m.updatedAt : Date.now(),
+      status: 'open',
+      winnerId: null,
+    };
+  }
+
+  /** A fresh, checked copy of a decoded co-op invite room, or null. */
+  function cleanCoopRoom(r) {
+    if (!r || typeof r !== 'object' || !COOP_ID_RE.test(r.id) || !isText(r.seed, 64)) return null;
+    if (!Array.isArray(r.commanders) || r.commanders.length > 8) return null;
+    const commanders = [];
+    for (const c of r.commanders) {
+      if (!c || typeof c !== 'object' || !CMD_ID_RE.test(c.id)) return null;
+      commanders.push({ id: c.id, name: clampName(c.name) });
+    }
+    const active = typeof r.activeCommanderId === 'string' ? r.activeCommanderId : null;
+    return {
+      id: r.id,
+      seed: r.seed,
+      difficulty: cleanDifficulty(r.difficulty),
+      kingdomName:
+        typeof r.kingdomName === 'string' ? r.kingdomName.slice(0, 40) : 'Shared Kingdom',
+      commanders,
+      turnIndex: isNum(r.turnIndex) ? r.turnIndex : 0,
+      turn: isNum(r.turn) ? r.turn : 0,
+      activeCommanderId: active && CMD_ID_RE.test(active) ? active : null,
+      wave: isNum(r.wave) ? r.wave : 0,
+      state: null,
+      history: [{ type: 'import', at: Date.now() }],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      status: 'active',
+    };
+  }
+
   function randomRoomId(prefix) {
     return `${prefix}-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
   }
@@ -249,6 +321,9 @@ const OnlineMultiplayer = (() => {
     if (Number.isInteger(payload.v) && payload.v > CODE_VERSION) {
       return { ok: false, error: MSG_NEWER_CODE, newer: true };
     }
+    if (!COOP_ID_RE.test(payload.roomId) || !isText(payload.seed, 64)) {
+      return { ok: false, error: SaveFormat.MSG.text };
+    }
     const checked = SaveFormat.prepare(payload.state);
     if (!checked.ok) return { ok: false, error: checked.error, newer: !!checked.newer };
     const me = getLocalCommander();
@@ -270,7 +345,7 @@ const OnlineMultiplayer = (() => {
     // Commander list: theirs, then anyone only I know of, then me.
     const commanders = [];
     const add = (c) => {
-      if (c && c.id && !commanders.some((x) => x.id === c.id)) {
+      if (c && CMD_ID_RE.test(c.id) && !commanders.some((x) => x.id === c.id)) {
         commanders.push({ ...c, name: String(c.name || 'Commander').slice(0, 24) });
       }
     };
@@ -282,8 +357,11 @@ const OnlineMultiplayer = (() => {
     const room = {
       id: payload.roomId,
       seed: payload.seed,
-      difficulty: payload.difficulty || have?.difficulty || 'normal',
-      kingdomName: payload.kingdomName || have?.kingdomName || 'Shared Kingdom',
+      difficulty: cleanDifficulty(payload.difficulty || have?.difficulty),
+      kingdomName:
+        (isText(payload.kingdomName, 40) && payload.kingdomName) ||
+        have?.kingdomName ||
+        'Shared Kingdom',
       commanders,
       turn,
       turnIndex: commanders.findIndex((c) => c.id === me.id),
@@ -319,10 +397,9 @@ const OnlineMultiplayer = (() => {
       if (Number.isInteger(payload.v) && payload.v > CODE_VERSION) {
         return { ok: false, error: MSG_NEWER_CODE, newer: true };
       }
-      const room = joinCoopRoom(payload.room.id, {
-        ...payload.room,
-        history: [{ type: 'import', at: Date.now() }],
-      });
+      const clean = cleanCoopRoom(payload.room);
+      if (!clean) return { ok: false, error: 'This co-op invite is not valid.' };
+      const room = joinCoopRoom(clean.id, clean);
       return { ok: true, type: 'coop', room };
     }
 
@@ -330,7 +407,7 @@ const OnlineMultiplayer = (() => {
 
     if (raw.startsWith('PVP:')) {
       const id = raw.slice(4).split(':')[0];
-      const match = store.pvpMatches[id];
+      const match = PVP_ID_RE.test(id) ? store.pvpMatches[id] : null;
       if (!match)
         return {
           ok: false,
@@ -351,13 +428,15 @@ const OnlineMultiplayer = (() => {
       if (Number.isInteger(payload.v) && payload.v > CODE_VERSION) {
         return { ok: false, error: MSG_NEWER_CODE, newer: true };
       }
-      const match = mergePvpMatch(store.pvpMatches[payload.match.id], payload.match);
+      const incoming = cleanPvpMatch(payload.match);
+      if (!incoming) return { ok: false, error: 'This duel code is not valid.' };
+      const match = mergePvpMatch(store.pvpMatches[incoming.id], incoming);
       store.pvpMatches[match.id] = match;
       store.activePvpId = match.id;
       save();
       if (typeof GameModes !== 'undefined') {
         GameModes.setMenuMode('pvp_endless');
-        GameModes.setMenuSeed(payload.match.seed);
+        GameModes.setMenuSeed(incoming.seed);
       }
       return { ok: true, type: 'pvp', match };
     }
@@ -516,7 +595,7 @@ const OnlineMultiplayer = (() => {
         showCoop && room
           ? `<div class="online-card">
           <div class="online-card-title">Shared Kingdom: ${escapeHtml(room.kingdomName)}</div>
-          <div class="online-card-meta">Room ${room.id} · Seed ${escapeHtml(room.seed)} · Wave ${room.wave || 0}</div>
+          <div class="online-card-meta">Room ${escapeHtml(room.id)} · Seed ${escapeHtml(room.seed)} · Wave ${escapeHtml(room.wave || 0)}</div>
           <div class="online-card-meta">Commanders: ${room.commanders.map((c) => escapeHtml(c.name)).join(' · ')}</div>
           <div class="online-card-meta">${isMyCoopTurn() ? '<strong>Your turn.</strong> Play, then use Hand Off in the pause menu to get a code for your partner' : `Waiting for a code from ${escapeHtml(room.commanders.find((c) => c.id === room.activeCommanderId)?.name || 'your partner')}`}</div>
           <button type="button" id="online-copy-coop" class="menu-btn small-btn">COPY CO-OP INVITE</button>
@@ -527,14 +606,14 @@ const OnlineMultiplayer = (() => {
       ${
         showPvp && pvp
           ? `<div class="online-card">
-          <div class="online-card-title">Duel by Code: ${pvp.id}</div>
-          <div class="online-card-meta">Seed ${escapeHtml(pvp.seed)} · ${pvp.entries.length} submission(s)</div>
+          <div class="online-card-title">Duel by Code: ${escapeHtml(pvp.id)}</div>
+          <div class="online-card-meta">Seed ${escapeHtml(pvp.seed)} · ${escapeHtml(pvp.entries.length)} submission(s)</div>
           ${
             pvp.entries.length
               ? `<ol class="online-pvp-list">${pvp.entries
                   .map(
                     (e) =>
-                      `<li>${escapeHtml(e.name)}: wave ${e.wave} · score ${e.score}${e.cheated ? ' · <span class="online-cheated">cheats used</span>' : ''}</li>`
+                      `<li>${escapeHtml(e.name)}: wave ${escapeHtml(e.wave)} · score ${escapeHtml(e.score)}${e.cheated ? ' · <span class="online-cheated">cheats used</span>' : ''}</li>`
                   )
                   .join('')}</ol>`
               : '<p class="online-card-meta">No scores yet. Both players run the same seed, then swap match codes.</p>'
