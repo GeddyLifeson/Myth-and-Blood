@@ -106,6 +106,73 @@ const pvpBegun = GameModes.beginSession('chad');
 assert(pvpBegun.session?.onlinePvp, 'pvp endless sets onlinePvp');
 assert(pvpBegun.session?.modeId === 'survival', 'pvp endless runs as survival');
 
+// A pasted share code is untrusted input: bad ids and types are refused, and nothing from a
+// code or a stored room reaches innerHTML unescaped.
+const XSS = '"><img src=x onerror=alert(1)>';
+const code = (kind, obj) => `${kind}:${SaveFormat.toText(obj)}`;
+const goodEntry = { commanderId: 'cmd-abc-123', name: 'Ann', wave: 3, kills: 9, score: 70 };
+const goodMatch = { id: 'PVP-ABC123-WXYZ', seed: 'seed-1', entries: [goodEntry] };
+localStorage._data = {};
+OnlineMultiplayer.load();
+for (const [label, m] of [
+  ['match id', { ...goodMatch, id: `PVP-1${XSS}` }],
+  ['prototype id', { ...goodMatch, id: '__proto__' }],
+  ['seed type', { ...goodMatch, seed: { x: 1 } }],
+  ['entries type', { ...goodMatch, entries: 'nope' }],
+  ['entry wave', { ...goodMatch, entries: [{ ...goodEntry, wave: XSS }] }],
+  ['entry score', { ...goodMatch, entries: [{ ...goodEntry, score: XSS }] }],
+  ['entry commanderId', { ...goodMatch, entries: [{ ...goodEntry, commanderId: XSS }] }],
+]) {
+  const r = OnlineMultiplayer.importShareCode(code('PVPDATA', { v: 1, match: m }));
+  assert(!r.ok, `PVPDATA with bad ${label} is refused`);
+}
+const badCoop = OnlineMultiplayer.importShareCode(
+  code('COOP', { v: 1, room: { id: `COOP-1${XSS}`, seed: 's', commanders: [], wave: 0 } })
+);
+assert(!badCoop.ok, 'COOP with bad room id is refused');
+const okLong = OnlineMultiplayer.importShareCode(
+  code('PVPDATA', {
+    v: 1,
+    match: { ...goodMatch, entries: [{ ...goodEntry, name: `<b>${'x'.repeat(99)}` }] },
+  })
+);
+assert(okLong.ok && okLong.match.entries[0].name.length <= 24, 'long entry name is clamped');
+
+const fakePanel = { innerHTML: '' };
+const realGet = globalThis.document.getElementById;
+globalThis.document.getElementById = (id) => (id === 'online-multiplayer-panel' ? fakePanel : null);
+// Stored data from before the fix may still hold hostile text, so the render must escape it too.
+localStorage._data['myth-and-blood-online-v1'] = JSON.stringify({
+  playerId: 'cmd-me',
+  playerName: XSS,
+  rooms: {
+    r: {
+      id: XSS,
+      seed: XSS,
+      kingdomName: XSS,
+      wave: XSS,
+      commanders: [{ id: 'cmd-me', name: XSS }],
+      activeCommanderId: 'cmd-me',
+    },
+  },
+  pvpMatches: {
+    p: {
+      id: XSS,
+      seed: XSS,
+      status: 'resolved',
+      entries: [{ commanderId: 'x', name: XSS, wave: XSS, score: XSS }],
+    },
+  },
+  activeRoomId: 'r',
+  activePvpId: 'p',
+});
+OnlineMultiplayer.load();
+GameModes.setMenuMode('pvp_endless');
+OnlineMultiplayer.renderMenuPanel();
+globalThis.document.getElementById = realGet;
+assert(fakePanel.innerHTML.includes('Duel by Code'), 'menu panel rendered the poisoned duel');
+assert(!fakePanel.innerHTML.includes('<img'), 'menu panel escapes every interpolation');
+
 if (failed) {
   console.error(`test-online-multiplayer: ${failed} failure(s)`);
   process.exit(1);
